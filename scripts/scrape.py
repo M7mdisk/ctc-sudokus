@@ -3,12 +3,13 @@
 
 Stdlib only, so it runs anywhere (local + GitHub Actions) with no install step.
 
-Two passes:
+Three passes:
   1. GET /sudokus          -> ordered index: ctc id, publish date, title, solver
   2. GET /sudoku?id=N      -> per-puzzle: name, author, variant, SudokuPad id, rules
+  3. GET sudokupad.app     -> does the SudokuPad puzzle carry a stored solution?
 
-Pass 2 is incremental: ids already present in data/puzzles.json are skipped,
-so a daily run costs a single request when nothing changed.
+Passes 2 and 3 are incremental (data/progress.json, data/solutions.json), so a
+daily run costs six HTTP requests when nothing changed.
 
 Usage:
   python3 scripts/scrape.py            # incremental
@@ -37,6 +38,16 @@ BASE = "https://crackingthecryptic.com"
 UA = "ctc-sudokus-pwa/1.0 (+https://github.com/M7mdisk/ctc-sudokus; personal puzzle index)"
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lzstring_min import decode_payload  # noqa: E402 - sibling module, stdlib only
+
+PAD_API = "https://sudokupad.app/api/puzzle/{}"
+# SudokuPad stores the solution under a "solution" key, in three shapes seen so
+# far: metadata.solution:"248763…" (Sudoku Maker v2025), solution:[5,9,8,…]
+# (SudokuPad's own format) and, in the oldest compact payloads, a note cell
+# {v:'solution: 248763…'}. Puzzles with no solution carry no such key at all —
+# and those are the ones whose check/reveal tools stay hidden in the player.
+SOLUTION_KEY = re.compile(r"""\bsolution\b['"]?\s*[:=]\s*""", re.I)
 
 PARSER_VERSION = 3  # bump when detail parsing changes; triggers a targeted refetch
 WORKERS = 4
@@ -268,7 +279,7 @@ def load_previous() -> dict[int, dict]:
         blob = json.loads(path.read_text("utf-8"))
     except Exception:  # noqa: BLE001
         return {}
-    keys = ("id", "date", "name", "author", "variant", "solver", "pad", "tags", "diff")
+    keys = ("id", "date", "name", "author", "variant", "solver", "pad", "tags", "diff", "sol")
     out = {}
     for row in blob.get("items", []):
         rec = dict(zip(keys, row))
@@ -305,6 +316,96 @@ def fetch_difficulty() -> dict[int, str]:
     return out
 
 
+def load_solutions() -> dict[str, int]:
+    """pad id -> 1 when SudokuPad carries a stored solution, 0 when it does not."""
+    path = DATA / "solutions.json"
+    if not path.exists():
+        return {}
+    try:
+        blob = json.loads(path.read_text("utf-8"))
+        return {str(k): int(v) for k, v in blob.items()}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def has_solution(payload: str | None) -> bool:
+    """True when the decoded SudokuPad payload carries an actual solution grid.
+
+    Value shapes seen: `"248763…"`, `[5,9,8,…]`, `["7","6",…]`, the padded
+    `"  7892   9653…"` some setters export, and the oldest `'solution: 248…'`
+    note cell. Every real one is at least a grid's worth of digits; an empty
+    value (`solution:''`, `[]`) means the puzzle has none.
+    """
+    if not payload:
+        return False
+    for m in SOLUTION_KEY.finditer(payload):
+        tail = payload[m.end():m.end() + 1000].lstrip()
+        if tail[:1] == "[":
+            end = tail.find("]")
+            value = tail[:end] if end != -1 else tail[:600]
+        elif tail[:1] in ("'", '"'):
+            end = tail.find(tail[0], 1)
+            value = tail[1:end] if end != -1 else tail[1:600]
+        else:
+            end = re.search(r"""['"\]},]""", tail)
+            value = tail[:end.start()] if end else tail[:400]
+        if sum(c.isdigit() for c in value) >= 16:
+            return True
+    return False
+
+
+def fetch_has_solution(pad: str) -> int | None:
+    """Probe one SudokuPad puzzle for a stored solution. None = inconclusive."""
+    raw = fetch(PAD_API.format(urllib.parse.quote(pad)))
+    if not raw:
+        return None
+    text = decode_payload(raw.strip())
+    if text is None:
+        return None
+    return 1 if has_solution(text) else 0
+
+
+def resolve_solutions(rows: list[dict], cache: dict[str, int], workers: int = WORKERS) -> dict[str, int]:
+    """Fill in solution availability for every puzzle that has a SudokuPad id."""
+    todo = sorted({r["pad"] for r in rows if r.get("pad") and r["pad"] not in cache})
+    if not todo:
+        return cache
+
+    print(f"probing {len(todo)} SudokuPad puzzles for a stored solution")
+    done = 0
+    lock = threading.Lock()
+
+    def work(pad: str) -> tuple[str, int | None]:
+        nonlocal done
+        result = fetch_has_solution(pad)
+        with lock:
+            done += 1
+            if done % 250 == 0:
+                print(f"  ... {done}/{len(todo)}", flush=True)
+                save_solutions(cache)
+        return pad, result
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for pad, result in pool.map(work, todo):
+            # Unknown (timeout / block) is left out of the cache so the next run
+            # retries it instead of freezing a wrong "no solution" verdict.
+            if result is not None:
+                cache[pad] = result
+            else:
+                print(f"  ? {pad} inconclusive - will retry next run", file=sys.stderr)
+    save_solutions(cache)
+    have = sum(1 for r in rows if r.get("pad") and cache.get(r["pad"]) == 1)
+    print(f"  {have} with a solution, {sum(1 for r in rows if r.get('pad') and cache.get(r['pad']) == 0)} without")
+    return cache
+
+
+def save_solutions(cache: dict[str, int]) -> None:
+    DATA.mkdir(parents=True, exist_ok=True)
+    (DATA / "solutions.json").write_text(
+        json.dumps(dict(sorted(cache.items())), separators=(",", ":")), "utf-8"
+    )
+
+
 def write_progress_files(rules: dict[int, str], progress: set[int]) -> None:
     DATA.mkdir(parents=True, exist_ok=True)
     (DATA / "rules.json").write_text(
@@ -328,6 +429,7 @@ def write_outputs(rows: list[dict], rules: dict[int, str], progress: set[int]) -
             r.get("pad"),
             len(r.get("tags") or []) and (r["tags"] if isinstance(r["tags"], str) else " ".join(r["tags"])) or "",
             r.get("diff"),
+            r.get("sol"),
         ]
         for r in rows
     ]
@@ -360,6 +462,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--full", action="store_true", help="refetch puzzles already on disk")
     ap.add_argument("--limit", type=int, default=0, help="only process N new puzzles (debug)")
+    ap.add_argument("--resol", action="store_true", help="re-probe SudokuPad solution availability")
     args = ap.parse_args()
 
     print(f"GET {BASE}/sudokus")
@@ -471,6 +574,11 @@ def main() -> int:
             rec["tags"] = rec.get("tags") or []
         rec["diff"] = difficulty.get(rec["id"])
         rows.append(rec)
+
+    solutions = {} if args.resol else load_solutions()
+    solutions = resolve_solutions(rows, solutions)
+    for rec in rows:
+        rec["sol"] = solutions.get(rec.get("pad") or "")
 
     write_outputs(rows, rules, progress)
     new_ids = [i for i in fresh if i not in previous]

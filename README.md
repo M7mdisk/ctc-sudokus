@@ -12,8 +12,9 @@ progressive web app and refreshed automatically.
   whether Simon or Mark solved it on the channel, the site's own difficulty
   rating, and inferred constraint tags (fog, thermo, arrow, killer, whisper, …).
 - **Filters** by constraint, setter, difficulty (easy / medium / hard / very
-  hard) and play state (new / unplayed / in progress / solved / favourites),
-  plus sort by date, name or setter.
+  hard), solution availability (SudokuPad puzzles that ship a stored solution —
+  the ones its check/reveal tools work on) and play state (new / unplayed / in
+  progress / solved / favourites), plus sort by date, name or setter.
 - **Play** without leaving the app: each puzzle opens in an embedded
   SudokuPad player (the same engine the official site uses), with the rules
   text and links to the original page and the video solve.
@@ -27,9 +28,10 @@ progressive web app and refreshed automatically.
 ## How it works
 
 ```
-scripts/scrape.py  ->                       data/puzzles.json      index (id, date, name, setter, variant, solver, pad id, tags, difficulty)
+scripts/scrape.py  ->                       data/puzzles.json      index (id, date, name, setter, variant, solver, pad id, tags, difficulty, has-solution)
                        data/rules.json        rules text per puzzle, fetched lazily by the player
                        data/progress.json     which puzzle pages have been read (keeps daily runs to 1 request)
+                       data/solutions.json    pad id -> 1/0, does SudokuPad ship a stored solution
 index.html app.js styles.css sw.js manifest.webmanifest icons/
 ```
 
@@ -37,8 +39,14 @@ index.html app.js styles.css sw.js manifest.webmanifest icons/
 `/sudokus`, then fetches each `/sudoku?id=N` page once for the setter, app
 variant, SudokuPad id and rules. Difficulty comes from the site's own rating —
 four requests to `/filter?difficultyfilter=…`, one per level, which covers every
-rated puzzle at once (three puzzles have no rating). Runs are incremental — a
-daily refresh costs six HTTP requests when nothing has been published.
+rated puzzle at once (three puzzles have no rating). Solution availability comes
+from SudokuPad itself: `GET sudokupad.app/api/puzzle/<pad id>` returns the puzzle
+as `scl` + an lz-string/base64 blob (`scripts/lzstring_min.py` decodes it), and
+puzzles that ship a stored solution carry it inside — those are the ones whose
+check/reveal tools work in the player. Slightly under half of them carry none.
+Both detail passes are cached (`progress.json`, `solutions.json`), so a daily
+refresh costs six HTTP requests when nothing has been published, plus one
+SudokuPad probe per new puzzle.
 
 Refresh runs on **GitHub Actions**: `.github/workflows/scrape.yml` — daily at
 06:17 UTC, plus a manual run with a `--full` backfill input. It scrapes, sanity

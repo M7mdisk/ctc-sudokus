@@ -33,6 +33,7 @@ const state = {
   tags: new Set(store.get('f.tags', [])),
   author: store.get('f.author', ''),
   diff: store.get('f.diff', ''),
+  sol: store.get('f.sol', ''),
   status: store.get('f.status', 'all'),
   sort: store.get('f.sort', 'newest'),
   view: [],          // filtered
@@ -46,7 +47,7 @@ const $ = (sel) => document.querySelector(sel);
 const el = {
   list: $('#list'), count: $('#countLine'), sync: $('#syncLine'),
   q: $('#q'), clearQ: $('#clearQ'), chips: $('#tagChips'),
-  author: $('#authorSel'), status: $('#statusSel'), sort: $('#sortSel'), diff: $('#diffSel'),
+  author: $('#authorSel'), status: $('#statusSel'), sort: $('#sortSel'), diff: $('#diffSel'), sol: $('#solSel'),
   reset: $('#resetBtn'), reset2: $('#resetBtn2'), empty: $('#empty'),
   sentinel: $('#sentinel'), wrap: $('.list-wrap'),
   player: $('#player'), pad: $('#pad'), stageNote: $('#stageNote'),
@@ -97,6 +98,8 @@ async function load() {
     pad: r[6] || '',
     tags: (r[7] || '').split(' ').filter(Boolean),
     diff: r[8] || '',
+    sol: r[9] === 1,           // SudokuPad carries a stored solution
+    solUnknown: r[9] !== 0 && r[9] !== 1,   // probe not run yet
     search: [r[2], r[3], r[4], (r[7] || ''), (r[8] || '')].join(' ').toLowerCase(),
   }));
 
@@ -137,6 +140,8 @@ function passes(it, { ignoreTags = false, ignoreStatus = false } = {}) {
   }
   if (state.author && it.author !== state.author) return false;
   if (state.diff && it.diff !== state.diff) return false;
+  if (state.sol === 'yes' && !it.sol) return false;
+  if (state.sol === 'no' && it.sol) return false;
   if (!ignoreTags) for (const t of state.tags) if (!it.tags.includes(t)) return false;
   if (!ignoreStatus) {
     switch (state.status) {
@@ -189,12 +194,13 @@ function buildDifficulty() {
 }
 
 function syncFilterControls() {
-  const dirty = state.tags.size > 0 || state.author || state.diff || state.status !== 'all' || state.q;
+  const dirty = state.tags.size > 0 || state.author || state.diff || state.sol || state.status !== 'all' || state.q;
   el.reset.hidden = !dirty;
   el.status.value = state.status;
   el.sort.value = state.sort;
   el.author.value = state.author;
   el.diff.value = state.diff;
+  el.sol.value = state.sol;
   el.clearQ.hidden = !state.q;
 }
 
@@ -249,7 +255,7 @@ function rowHTML(it) {
   return `<li class="row" data-id="${it.id}">
     <div class="row-main">
       <div class="row-name">${isNew ? '<span class="flag-dot" title="New"></span>' : ''}${esc(it.name)}</div>
-      <div class="row-sub">${solver}${it.diff ? `<span class="diff" data-d="${esc(it.diff)}">${diffLabel(it.diff)}</span><span class="sep">·</span>` : ''}<span class="setter">${esc(it.author || 'Unknown setter')}</span><span class="sep">·</span><span>${fmtDate(it.date)}</span></div>
+      <div class="row-sub">${solver}${it.diff ? `<span class="diff" data-d="${esc(it.diff)}">${diffLabel(it.diff)}</span><span class="sep">·</span>` : ''}<span class="setter">${esc(it.author || 'Unknown setter')}</span><span class="sep">·</span><span>${fmtDate(it.date)}</span>${it.pad && !it.sol && !it.solUnknown ? '<span class="sep">·</span><span class="nosol" title="SudokuPad has no stored solution for this puzzle, so its check and reveal tools are unavailable">no solution</span>' : ''}</div>
     </div>
     <div class="row-right">${chipFor(it)}${icon}</div>
   </li>`;
@@ -283,7 +289,7 @@ async function openPuzzle(id, { push = true } = {}) {
   state.current = it;
   state.scrollY = el.wrap.scrollTop;
   el.pName.textContent = it.name;
-  el.pMeta.textContent = [it.author || 'Unknown setter', it.diff && diffLabel(it.diff), it.variant, fmtDate(it.date)].filter(Boolean).join('  ·  ');
+  el.pMeta.textContent = [it.author || 'Unknown setter', it.diff && diffLabel(it.diff), it.variant, fmtDate(it.date), !it.sol && 'no stored solution'].filter(Boolean).join('  ·  ');
   el.favBtn.classList.toggle('on', favs.has(id));
   el.doneBtn.classList.toggle('on', solved.has(id));
   el.doneBtn.title = solved.has(id) ? 'Solved — tap to undo' : 'Mark solved';
@@ -436,10 +442,11 @@ el.status.addEventListener('change', () => { state.status = el.status.value; sto
 el.sort.addEventListener('change', () => { state.sort = el.sort.value; store.set('f.sort', state.sort); apply(); });
 el.author.addEventListener('change', () => { state.author = el.author.value; store.set('f.author', state.author); apply(); });
 el.diff.addEventListener('change', () => { state.diff = el.diff.value; store.set('f.diff', state.diff); apply(); });
+el.sol.addEventListener('change', () => { state.sol = el.sol.value; store.set('f.sol', state.sol); apply(); });
 
 function resetFilters() {
-  state.q = ''; state.tags.clear(); state.author = ''; state.diff = ''; state.status = 'all';
-  store.set('f.tags', []); store.set('f.author', ''); store.set('f.diff', ''); store.set('f.status', 'all');
+  state.q = ''; state.tags.clear(); state.author = ''; state.diff = ''; state.sol = ''; state.status = 'all';
+  store.set('f.tags', []); store.set('f.author', ''); store.set('f.diff', ''); store.set('f.sol', ''); store.set('f.status', 'all');
   buildChips(); apply();
 }
 el.reset.addEventListener('click', resetFilters);
