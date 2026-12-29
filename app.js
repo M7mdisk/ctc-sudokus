@@ -23,6 +23,29 @@ const store = {
 const favs = new Set(store.get('fav', []));
 const solved = new Set(store.get('solved', []));
 const played = new Set(store.get('played', []));
+const HISTORY_MAX = 300;
+// [{ id, last (ms), count }] newest first. Seeded once from the pre-history
+// "played" set so existing plays are not lost (no timestamps -> last: 0).
+let hist = store.get('history', null);
+if (!Array.isArray(hist)) {
+  hist = [...played].map((id) => ({ id, last: 0, count: 1 }));
+  store.set('history', hist);
+}
+
+function recordVisit(id) {
+  const now = Date.now();
+  const i = hist.findIndex((h) => h.id === id);
+  if (i >= 0) {
+    const [e] = hist.splice(i, 1);
+    e.last = now;
+    e.count = (e.count || 1) + 1;
+    hist.unshift(e);
+  } else {
+    hist.unshift({ id, last: now, count: 1 });
+  }
+  if (hist.length > HISTORY_MAX) hist.length = HISTORY_MAX;
+  store.set('history', hist);
+}
 
 /* ── state ───────────────────────────────────────────────── */
 const state = {
@@ -49,7 +72,10 @@ const el = {
   q: $('#q'), clearQ: $('#clearQ'), chips: $('#tagChips'),
   author: $('#authorSel'), status: $('#statusSel'), sort: $('#sortSel'), diff: $('#diffSel'), sol: $('#solSel'),
   reset: $('#resetBtn'), reset2: $('#resetBtn2'), empty: $('#empty'),
-  sentinel: $('#sentinel'), wrap: $('.list-wrap'),
+  sentinel: $('#sentinel'), wrap: $('main.list-wrap'),
+  controls: $('.controls'), historyBtn: $('#historyBtn'),
+  historyView: $('#historyView'), histList: $('#histList'), histCount: $('#histCount'),
+  histEmpty: $('#histEmpty'), histClear: $('#histClear'),
   player: $('#player'), pad: $('#pad'), stageNote: $('#stageNote'),
   pName: $('#pName'), pMeta: $('#pMeta'), favBtn: $('#favBtn'), doneBtn: $('#doneBtn'),
   rulesBtn: $('#rulesBtn'), rulesSheet: $('#rulesSheet'), rulesBody: $('#rulesBody'),
@@ -316,6 +342,7 @@ async function openPuzzle(id, { push = true } = {}) {
 
   played.add(id);
   store.set('played', [...played]);
+  recordVisit(id);
 
   el.player.hidden = false;
   document.body.style.overflow = 'hidden';
@@ -396,13 +423,149 @@ $('#shareBtn').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText(url); toast('Link copied'); } catch { toast(url); }
 });
 
+/* ── history view ────────────────────────────────────────── */
+let histOpen = false;
+
+function fmtAgo(ts) {
+  if (!ts) return 'earlier';
+  const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (s < 60) return 'just now';
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} min ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h} h ago`;
+  const d = Math.floor(h / 24);
+  if (d === 1) return 'yesterday';
+  if (d < 7) return `${d} d ago`;
+  return new Date(ts).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+}
+
+function dayLabel(ts) {
+  if (!ts) return 'Earlier';
+  const now = new Date();
+  const d = new Date(ts);
+  const dayStart = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const gap = Math.round((dayStart(now) - dayStart(d)) / 86400000);
+  if (gap === 0) return 'Today';
+  if (gap === 1) return 'Yesterday';
+  return d.toLocaleDateString('en-GB', {
+    weekday: 'short', day: 'numeric', month: 'short',
+    year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric',
+  });
+}
+
+function historyEntries() {
+  return [...hist].sort((a, b) => b.last - a.last);
+}
+
+function historyRowHTML(e) {
+  const it = findItem(e.id);
+  const isSolved = solved.has(e.id);
+  const isFav = favs.has(e.id);
+  let icon = '';
+  if (isSolved) icon = `<span class="state-ico solved" title="Solved"><svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></span>`;
+  else if (isFav) icon = `<span class="state-ico fav" title="Favourite"><svg viewBox="0 0 24 24"><path d="m12 3.6 2.6 5.4 5.9.8-4.3 4.2 1 5.9-5.2-2.9-5.2 2.9 1-5.9L3.5 9.8l5.9-.8z"/></svg></span>`;
+
+  let solver = '';
+  if (it?.solver === 'S') solver = `<span class="solver S" title="Solved by Simon">S</span>`;
+  else if (it?.solver === 'M') solver = `<span class="solver M" title="Solved by Mark">M</span>`;
+
+  const meta = [];
+  if (it) {
+    if (it.diff) meta.push(`<span class="diff" data-d="${esc(it.diff)}">${diffLabel(it.diff)}</span>`);
+    if (it.author) meta.push(`<span class="setter">${esc(it.author)}</span>`);
+    if (e.count > 1) meta.push(`<span>${e.count}× played</span>`);
+  } else {
+    meta.push('<span>not in the current index</span>');
+  }
+
+  return `<li class="row" data-id="${e.id}">
+    <div class="row-main">
+      <div class="row-name">${esc(it ? it.name : `Puzzle #${e.id}`)}</div>
+      <div class="row-sub">${solver}${meta.join('<span class="sep">·</span>')}</div>
+    </div>
+    <div class="row-right">${it ? chipFor(it) : ''}<span class="when">${esc(fmtAgo(e.last))}</span>${icon}</div>
+  </li>`;
+}
+
+function renderHistory() {
+  const entries = historyEntries();
+  el.histEmpty.hidden = entries.length !== 0;
+  el.histCount.innerHTML = entries.length
+    ? `<b>${num(entries.length)}</b> puzzle${entries.length === 1 ? '' : 's'} visited`
+    : 'Recently visited';
+  el.histClear.hidden = entries.length === 0;
+  let html = '';
+  let lastDay = null;
+  for (const e of entries) {
+    const day = dayLabel(e.last);
+    if (day !== lastDay) { html += `<li class="hgroup">${esc(day)}</li>`; lastDay = day; }
+    html += historyRowHTML(e);
+  }
+  el.histList.innerHTML = html;
+}
+
+function showHistory() {
+  if (!state.items.length) return;   // data not loaded yet; load() will route again
+  histOpen = true;
+  el.controls.hidden = true;
+  el.wrap.hidden = true;
+  el.historyView.hidden = false;
+  el.historyBtn.classList.add('on');
+  renderHistory();
+  el.historyView.scrollTop = 0;
+}
+
+function hideHistory() {
+  if (!histOpen) return;
+  histOpen = false;
+  el.controls.hidden = false;
+  el.wrap.hidden = false;
+  el.historyView.hidden = true;
+  el.historyBtn.classList.remove('on');
+}
+
+el.historyBtn.addEventListener('click', () => {
+  if (histOpen) {
+    history.replaceState(null, '', location.pathname + location.search);
+    hideHistory();
+  } else {
+    location.hash = '#/history';
+  }
+});
+
+el.histList.addEventListener('click', (e) => {
+  const row = e.target.closest('.row');
+  if (row) openPuzzle(Number(row.dataset.id));
+});
+
+el.histClear.addEventListener('click', () => {
+  if (el.histClear.dataset.armed) {
+    hist.length = 0;
+    store.set('history', []);
+    delete el.histClear.dataset.armed;
+    el.histClear.textContent = 'Clear history';
+    renderHistory();
+    toast('History cleared');
+    return;
+  }
+  el.histClear.dataset.armed = '1';
+  el.histClear.textContent = 'Tap again to clear';
+  setTimeout(() => {
+    if (!el.histClear.dataset.armed) return;
+    delete el.histClear.dataset.armed;
+    el.histClear.textContent = 'Clear history';
+  }, 3000);
+});
+
 /* ── routing ─────────────────────────────────────────────── */
 function routeFromHash() {
   const hash = location.hash;
   const m = hash.match(/^#\/p\/(\d+)$/);
-  if (m) { openPuzzle(Number(m[1]), { push: false }); return; }
+  if (m) { hideHistory(); openPuzzle(Number(m[1]), { push: false }); return; }
 
   if (hash === '#random') {
+    hideHistory();
     history.replaceState(null, '', location.pathname);
     const pool = state.items.filter((it) => !solved.has(it.id));
     const pick = (pool.length ? pool : state.items)[Math.floor(Math.random() * (pool.length || state.items.length))];
@@ -410,33 +573,47 @@ function routeFromHash() {
     return;
   }
   if (hash === '#fav') {
+    hideHistory();
     state.status = 'fav';
     store.set('f.status', 'fav');
     history.replaceState(null, '', location.pathname);
     apply();
     return;
   }
+  if (hash === '#/history') {
+    closePuzzle({ fromHistory: true });
+    showHistory();
+    return;
+  }
   closePuzzle({ fromHistory: true });
+  hideHistory();
 }
 
 window.addEventListener('hashchange', routeFromHash);
-window.addEventListener('popstate', () => {
-  const m = location.hash.match(/^#\/p\/(\d+)$/);
-  if (m) openPuzzle(Number(m[1]), { push: false });
-  else closePuzzle({ fromHistory: true });
-});
 
 /* ── controls ────────────────────────────────────────────── */
 let searchTimer;
 el.q.addEventListener('input', () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
+    if (histOpen) {
+      history.replaceState(null, '', location.pathname + location.search);
+      hideHistory();
+    }
     state.q = el.q.value.trim().toLowerCase();
     apply();
   }, 110);
 });
 
-el.clearQ.addEventListener('click', () => { el.q.value = ''; state.q = ''; apply(); el.q.focus(); });
+el.clearQ.addEventListener('click', () => {
+  el.q.value = ''; state.q = '';
+  if (histOpen) {
+    history.replaceState(null, '', location.pathname + location.search);
+    hideHistory();
+  }
+  apply();
+  el.q.focus();
+});
 
 el.status.addEventListener('change', () => { state.status = el.status.value; store.set('f.status', state.status); apply(); });
 el.sort.addEventListener('change', () => { state.sort = el.sort.value; store.set('f.sort', state.sort); apply(); });
@@ -471,6 +648,10 @@ setTheme(store.get('theme', matchMedia('(prefers-color-scheme: light)').matches 
 
 $('#brand').addEventListener('click', () => {
   if (state.current) state.pushed ? history.back() : closePuzzle();
+  if (histOpen) {
+    history.replaceState(null, '', location.pathname + location.search);
+    hideHistory();
+  }
   el.wrap.scrollTo({ top: 0, behavior: 'smooth' });
 });
 
@@ -487,6 +668,7 @@ document.addEventListener('keydown', (e) => {
     else if (open) state.pushed ? history.back() : closePuzzle();
   }
   else if (e.key === 'r') { if (!el.rulesSheet.hidden) return; $('#randomBtn').click(); }
+  else if (e.key === 'h' && !open) { el.historyBtn.click(); }
   else if (e.key === 'f' && open) { el.favBtn.click(); }
   else if (e.key === 's' && open) { el.doneBtn.click(); }
 });

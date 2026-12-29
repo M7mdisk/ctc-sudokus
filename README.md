@@ -20,6 +20,9 @@ progressive web app and refreshed automatically.
   text and links to the original page and the video solve.
 - **Installable PWA**: home-screen icon, offline app shell and cached index,
   deep links (`#/p/3522`), dark/light theme.
+- **History**: a recently-visited page (top-bar clock icon, or `H`) lists every
+  puzzle you've opened, newest first, grouped by day with play counts and
+  time since last open.
 - **Local state only**: favourites, solved marks and history live in
   `localStorage`. No accounts, no analytics, no backend.
 - **Stays fresh**: a scheduled GitHub Action re-scrapes the index daily and
